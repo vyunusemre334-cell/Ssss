@@ -30,6 +30,46 @@ jobs:
           rm -rf "$ROOT/META-INF"
           cp -r "$ROOT"/. src/main/resources/
 
+      - name: Prepare identity mappings (intermediary -> named)
+        run: |
+          curl -fsSL -o intermediary.jar https://maven.fabricmc.net/net/fabricmc/intermediary/1.20.6/intermediary-1.20.6-v2.jar
+          mkdir -p _map
+          unzip -q intermediary.jar -d _map
+          python3 - <<'PY'
+          import re
+          path = '_map/mappings/mappings.tiny'
+          lines = open(path, encoding='utf-8').read().split('\n')
+
+          # official class name -> intermediary class name
+          cmap = {}
+          for l in lines[1:]:
+              if l.startswith('c\t'):
+                  p = l.split('\t')
+                  if len(p) >= 3:
+                      cmap[p[1]] = p[2]
+
+          def remap_desc(d):
+              return re.sub(r'L([^;]+);', lambda m: 'L' + cmap.get(m.group(1), m.group(1)) + ';', d)
+
+          out = ['tiny\t2\t0\tintermediary\tnamed']
+          for l in lines[1:]:
+              if l == '':
+                  continue
+              if l.startswith('c\t'):
+                  p = l.split('\t')
+                  out.append('c\t%s\t%s' % (p[2], p[2]))
+                  continue
+              n = len(l) - len(l.lstrip('\t'))
+              p = l.lstrip('\t').split('\t')
+              if n >= 1 and p[0] in ('m', 'f') and len(p) >= 4:
+                  out.append('\t' * n + '\t'.join([p[0], remap_desc(p[1]), p[3], p[3]]))
+              else:
+                  out.append(l)
+          open(path, 'w', encoding='utf-8').write('\n'.join(out) + '\n')
+          PY
+          head -n 8 _map/mappings/mappings.tiny
+          (cd _map && zip -qr ../identity-mappings.jar mappings)
+
       - name: Generate Gradle project
         run: |
           cat > settings.gradle <<'EOF'
@@ -62,8 +102,7 @@ jobs:
 
           dependencies {
             minecraft 'com.mojang:minecraft:1.20.6'
-            // Sources use intermediary names (class_xxx), so intermediary is used as the mappings
-            mappings 'net.fabricmc:intermediary:1.20.6:v2'
+            mappings files('identity-mappings.jar')
             modImplementation 'net.fabricmc:fabric-loader:0.15.11'
             modImplementation 'net.fabricmc.fabric-api:fabric-api:0.97.8+1.20.6'
           }
@@ -87,7 +126,9 @@ jobs:
           EOF
 
       - name: Build
-        run: gradle build --no-daemon
+        run: |
+          set -o pipefail
+          gradle build --no-daemon --stacktrace 2>&1 | tee build.log
 
       - name: Upload jar
         uses: actions/upload-artifact@v4
@@ -97,3 +138,10 @@ jobs:
             build/libs/*.jar
             !build/libs/*-sources.jar
             !build/libs/*-dev.jar
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
